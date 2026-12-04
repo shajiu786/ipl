@@ -94,6 +94,9 @@ jobs:
             echo "Importing IPL Mega Auction 2026 players..."
             npm run import:csv -- ../data/ipl_mega_auction_2026_players.csv --dataset=mega2026
 
+            echo "Importing Crick Auction Pool players..."
+            npm run import:csv -- ../data/crick_auction_players.csv --dataset=crick
+
             echo "Applying duplicate cleanup..."
             npm run dedupe:players -- --apply
 
