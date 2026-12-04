@@ -4,6 +4,7 @@ import {
 } from '../services/auction.js';
 import { enrichPlayerPhoto } from '../services/enrich.js';
 import { datasetOfRoom } from '../services/modes.js';
+import { createRoomSync } from '../services/sync.js';
 
 const PLAYER_COLS = 'id,name,role,nationality,batting_style,bowling_style,photo_url,base_price_paise,source_data,stats';
 const ADVANCE_DELAY_MS = Number(process.env.ADVANCE_DELAY_MS || 3000);          // gap between SOLD/UNSOLD and the next player (the pop-up shows for ~2s)
@@ -15,6 +16,7 @@ export function registerSockets(io, pool) {
   const deadlineTimers = new Map();
   const advanceTimers = new Map();
   const photoTried = new Set();
+  const roomSync = createRoomSync();   // snapshot + patch numbering per room (see services/sync.js)
 
   /* ------------------------------------------------------------------ timers */
   const clearAdvanceTimer = code => { clearTimeout(advanceTimers.get(norm(code))); advanceTimers.delete(norm(code)); };
@@ -59,7 +61,10 @@ export function registerSockets(io, pool) {
     if (state.status === 'active' && state.deadline) scheduleRoomTimer(room.code, state.deadline); else clearRoomTimer(room.code);
     if (out.settled) scheduleAdvance(room.code);
     else if (!['sold', 'unsold'].includes(state.status)) clearAdvanceTimer(room.code);
-    io.to(room.code).emit('auction:state', publicState(room, state));
+    // Send a small patch when only a few fields changed, a full snapshot otherwise. Both carry the server clock.
+    const msg = roomSync.next(norm(room.code), publicState(room, state));
+    if (msg?.kind === 'patch') io.to(room.code).emit('auction:patch', msg);
+    else if (msg) io.to(room.code).emit('auction:state', { ...msg.state, sync: { epoch: msg.epoch, seq: msg.seq, serverNow: msg.serverNow } });
     for (const [event, payload] of out.events || []) io.to(room.code).emit(event, payload);
     if (out.liveCurrent) warmPlayer(room.code, state.currentPlayer);
   };
@@ -297,6 +302,21 @@ export function registerSockets(io, pool) {
       } finally { client.release(); }
     });
 
+    // Clock sync: the client measures the round trip and works out how far its clock is from ours.
+    socket.on('clock:sync', (_payload, ack) => { if (typeof ack === 'function') ack({ serverNow: Date.now() }); });
+
+    // A client that missed a patch (or came back from sleep) asks for the current state again.
+    socket.on('auction:resync', async (_payload, ack = () => {}) => {
+      try {
+        const code = socket.data?.roomCode;
+        if (!code) return ack({ ok: false, error: 'not_in_room' });
+        const room = await roomByCode(code);
+        if (!room) return ack({ ok: false, error: 'room_not_found' });
+        const snap = roomSync.current(norm(code), publicState(room, room.state || {}));
+        ack({ ok: true, sync: { epoch: snap.epoch, seq: snap.seq, serverNow: snap.serverNow }, state: snap.state });
+      } catch { ack({ ok: false, error: 'resync_failed' }); }
+    });
+
     socket.on('room:join-live', async ({ code, participantId } = {}, ack = () => {}) => {
       try {
         const room = await roomByCode(code);
@@ -313,7 +333,8 @@ export function registerSockets(io, pool) {
         socket.to(room.code).emit('presence:changed', { participantId, connected: true });
         const participants = (await pool.query('SELECT participant_id,display_name,team_key,is_host,connected FROM room_participants WHERE room_id=$1 ORDER BY display_name', [room.id])).rows;
         io.to(room.code).emit('lobby:participants', participants);
-        ack({ ok: true, room: { code: room.code, state: publicState(room, st), config: room.config, status: room.status }, participants });
+        const snap = roomSync.current(norm(room.code), publicState(room, st));
+        ack({ ok: true, serverNow: snap.serverNow, sync: { epoch: snap.epoch, seq: snap.seq, serverNow: snap.serverNow }, room: { code: room.code, state: snap.state, config: room.config, status: room.status }, participants });
       } catch { ack({ ok: false, error: 'join_failed' }); }
     });
 

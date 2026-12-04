@@ -59,6 +59,12 @@ try {
     const attribution = pick(r, ['source', 'sourceattribution', 'datasource']);
     const cutoff = pick(r, ['datacutoff', 'cutoffdate']);
     const externalId = pick(r, ['playerid', 'id']);
+    // Optional per-player numbers in the CSV become the stats column (same shape the Cricsheet enrich step writes).
+    const n = k => { const v = pick(r, [k]); return v === null || String(v).trim() === '' || Number.isNaN(Number(v)) ? null : Number(v); };
+    const csvStats = { matches: n('iplmatches'), bat: { runs: n('iplruns'), avg: n('battingaverage'), sr: n('strikerate') }, bowl: { wkts: n('iplwickets'), econ: n('economy'), avg: n('bowlingaverage') } };
+    const hasBat = Object.values(csvStats.bat).some(v => v !== null), hasBowl = Object.values(csvStats.bowl).some(v => v !== null);
+    const statsJson = csvStats.matches !== null || hasBat || hasBowl
+      ? JSON.stringify({ source: 'csv', scope: 'IPL career', matches: csvStats.matches, bat: hasBat ? csvStats.bat : null, bowl: hasBowl ? csvStats.bowl : null }) : null;
     const values = [name, role || null, nationality || null, photo || null, moneyToPaise(baseKey ? r[baseKey] : null, baseKey || ''), JSON.stringify(r), attribution || null, cutoff || null, externalId || null];
 
     // Re-running the import updates the existing row instead of inserting a second copy.
@@ -69,14 +75,14 @@ try {
     if (existing.rowCount) {
       await pool.query(
         `UPDATE players SET name=$2, role=$3, nationality=$4, photo_url=COALESCE(photo_url,$5), base_price_paise=$6, source_data=$7::jsonb,
-           source_attribution=$8, data_cutoff=$9, external_id=$10, dataset=$11 WHERE id=$1`,
-        [existing.rows[0].id, ...values, dataset]
+           source_attribution=$8, data_cutoff=$9, external_id=$10, dataset=$11, stats=COALESCE($12::jsonb, stats) WHERE id=$1`,
+        [existing.rows[0].id, ...values, dataset, statsJson]
       );
       updated++;
     } else {
       await pool.query(
-        `INSERT INTO players(name, role, nationality, photo_url, base_price_paise, source_data, source_attribution, data_cutoff, external_id, dataset)
-         VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10)`, [...values, dataset]);
+        `INSERT INTO players(name, role, nationality, photo_url, base_price_paise, source_data, source_attribution, data_cutoff, external_id, dataset, stats)
+         VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,COALESCE($11::jsonb,'{}'::jsonb))`, [...values, dataset, statsJson]);
       inserted++;
     }
   }

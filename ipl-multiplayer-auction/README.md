@@ -131,3 +131,19 @@ See `server/.env.example` and `client/.env.example`. Never commit `.env` files o
 - This is a functional starter, not a hardened production tournament platform. Before public launch, add a proper identity provider, rate limiting, audit logging, and production security review.
 - Voice signaling is provided; full WebRTC peer connection orchestration may need adapting for your chosen room topology and expected participant count.
 - The included player CSV is user-provided. The app does not claim the records are official or verified.
+
+## Room sync (snapshot + patches + server clock)
+
+The server owns each room's state. A client receives a full snapshot when it joins, then small `auction:patch` messages (path-based ops numbered `epoch` + `seq`). If a patch does not follow the last one, or every 30 s, the client asks for `auction:resync`. Every message carries `serverNow`, and the client measures its clock offset with `clock:sync` round trips, so the bid countdown is drawn from the server deadline on every device. Code: `server/src/services/sync.js`, `client/src/lib/sync.js`.
+
+## Crick Auction Pool mode
+
+468 players (ratings, traits, photos, IPL stats) in `data/crick_auction_players.csv`. Load it with:
+
+```bash
+cd server && npm run import:csv -- ../data/crick_auction_players.csv && npm run enrich:players
+```
+
+## Themes
+
+Two themes: **Dark Premium** (default) and **Light**. Older saved themes map to the nearest one.

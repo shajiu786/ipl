@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import { io } from "socket.io-client";
+import { applyOps, createClock, syncClock } from "./lib/sync.js";
 import {
   ArrowRight, Check, Clipboard, Crown, Gavel, Layers, ListOrdered, Star,
   MessageCircle, Mic, MicOff, Pause, Play, Radio, Send, Trophy,
@@ -85,26 +86,18 @@ const friendly = code => ERRORS[code] || code || "Something went wrong";
 // Game modes: each one auctions its own player dataset (see server/src/services/modes.js)
 const MODES = {
   legends: { key: "legends", name: "IPL Legends Auction", short: "Legends", tagline: "Iconic IPL stars from every era, auctioned in themed sets.", badge: "Classic" },
-  mega2026: { key: "mega2026", name: "IPL Mega Auction 2026", short: "Mega 2026", tagline: "The real IPL 2026 auction pool: capped and uncapped players at official base prices.", badge: "New" }
+  mega2026: { key: "mega2026", name: "IPL Mega Auction 2026", short: "Mega 2026", tagline: "The real IPL 2026 auction pool: capped and uncapped players at official base prices.", badge: "New" },
+  crick: { key: "crick", name: "Crick Auction Pool", short: "Crick Pool", tagline: "468 players with ratings, IPL stats and photos: current squads plus all-time legends.", badge: "New" }
 };
 const modeOf = r => MODES[r?.config?.mode] || MODES.legends;
 
 const THEMES = [
-  { id: "stadium", name: "Stadium Broadcast", description: "Navy · floodlight · lime", swatches: ["#080b12", "#c7f36b", "#56c8ff"] },
-  { id: "broadcast", name: "Broadcast Pro", description: "Midnight · electric blue", swatches: ["#07111f", "#43a5ff", "#f2f7ff"] },
-  { id: "royal", name: "Royal Gold", description: "Black · gold · champagne", swatches: ["#100d0a", "#e8bd69", "#f7e7c5"] },
-  { id: "black", name: "Midnight Black", description: "Graphite · monochrome", swatches: ["#080808", "#f3f4f6", "#858b98"] },
-  { id: "ipl", name: "IPL Energy", description: "Deep blue · vibrant orange", swatches: ["#081326", "#ff8a36", "#5c8cff"] },
-  { id: "arctic", name: "Arctic Light", description: "Clean white · silver · blue", swatches: ["#f3f6fb", "#2563eb", "#d6deea"] },
-  { id: "emerald", name: "Emerald Elite", description: "Forest · emerald · ivory", swatches: ["#071710", "#34d399", "#f0fdf4"] },
-  { id: "crimson", name: "Crimson Arena", description: "Charcoal · crimson · silver", swatches: ["#130b10", "#ff4d6d", "#d9dce5"] },
-  { id: "purple", name: "Purple Nebula", description: "Black · violet · neon", swatches: ["#100a1c", "#a78bfa", "#ec4899"] },
-  { id: "carbon", name: "Carbon Fiber", description: "Graphite · steel", swatches: ["#111316", "#aab3c2", "#e5e7eb"] },
-  { id: "retro", name: "Retro Cricket", description: "Cream · forest · burgundy", swatches: ["#f4eddf", "#1f5a43", "#7c2638"] },
-  { id: "cyber", name: "Neon Cyber", description: "Black · cyan · magenta", swatches: ["#070b13", "#22d3ee", "#f472b6"] },
-  { id: "blue", name: "Royal Blue", description: "Navy · royal blue · champagne", swatches: ["#07142b", "#4d83ff", "#f0d49b"] },
-  { id: "night", name: "Stadium Night", description: "Pitch green · floodlight white", swatches: ["#07130f", "#7ce0a3", "#f4fff8"] }
+  { id: "dark", name: "Dark Premium", description: "Black · champagne gold", swatches: ["#07080b", "#e0b866", "#f6f3ec"] },
+  { id: "light", name: "Light", description: "Ivory · deep gold", swatches: ["#f6f4ef", "#a8761a", "#1c1a14"] }
 ];
+// Themes from older versions map to the nearest of the two that remain.
+const LIGHT_LEGACY = new Set(["arctic", "retro"]);
+const normalizeTheme = saved => THEMES.some(t => t.id === saved) ? saved : LIGHT_LEGACY.has(saved) ? "light" : "dark";
 
 function ThemePicker({ value, onChange, compact = false }) {
   const [open, setOpen] = useState(false);
@@ -261,7 +254,7 @@ function PlayerPhoto({ player }) {
 export default function App() {
   const [page, setPage] = useState("home");
   const [theme, setTheme] = useState(() => {
-    try { const saved = localStorage.getItem("auctionroom-theme"); return THEMES.some(t => t.id === saved) ? saved : "stadium"; } catch { return "stadium"; }
+    try { return normalizeTheme(localStorage.getItem("auctionroom-theme")); } catch { return "dark"; }
   });
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -327,6 +320,8 @@ export default function App() {
   const [endTab, setEndTab] = useState("squads");
 
   const socketRef = useRef(null);
+  const clockRef = useRef(createClock());                       // server clock minus local clock
+  const syncRef = useRef({ epoch: null, seq: 0, state: null });  // last room state we know the server sent
   const barRef = useRef(null);
   const dbgRef = useRef({});
   const audioRef = useRef(null);
@@ -462,15 +457,26 @@ export default function App() {
     const socket = io(SOCKET_URL, { transports: ["websocket", "polling"] });
     socketRef.current = socket;
 
+    // Take the room state the server just sent and remember which patch comes next.
+    const adopt = (state, sync) => {
+      syncRef.current = { epoch: sync?.epoch ?? null, seq: sync?.seq ?? 0, state };
+      setAuction(state);
+    };
+    const resync = () => socket.emit("auction:resync", {}, res => { if (res?.ok) adopt(res.state, res.sync); });
+    let clockTimer = null;
     socket.on("connect", () => {
       setSocketConnected(true);
+      clockRef.current.reset();
+      syncClock(socket, clockRef.current);
+      clearInterval(clockTimer);
+      clockTimer = setInterval(() => { syncClock(socket, clockRef.current, 2); resync(); }, 30000);
       socket.emit("room:join-live", {
         code,
         participantId: p.participantId || p.participant_id
       }, response => {
         if (response?.ok) {
           if (response.room?.state) {
-            setAuction(response.room.state);
+            adopt(response.room.state, response.sync);
             if (["active", "paused", "sold", "unsold", "ended"].includes(response.room.state.status)) setPage("auction");
           }
           if (response.room?.config) setRoom(old => ({ ...(old || {}), config: response.room.config }));
@@ -493,6 +499,7 @@ export default function App() {
     });
 
     socket.on("disconnect", () => {
+      clearInterval(clockTimer);
       setSocketConnected(false);
       setNotice("Connection lost. Reconnecting and syncing room state…");
     });
@@ -609,7 +616,17 @@ export default function App() {
       document.getElementById(`voice-audio-${peerId}`)?.remove();
     });
 
-    socket.on("auction:state", state => {
+    socket.on("auction:patch", msg => {
+      const cur = syncRef.current;
+      // A patch only fits if it follows the one we already have; otherwise ask for a fresh snapshot.
+      if (!cur.state || msg.epoch !== cur.epoch || msg.prev !== cur.seq) return resync();
+      const next = applyOps(cur.state, msg.ops);
+      syncRef.current = { epoch: msg.epoch, seq: msg.seq, state: next };
+      setAuction(next);
+      if (["active", "paused", "sold", "unsold", "ended"].includes(next?.status)) setPage("auction");
+    });
+    socket.on("auction:state", ({ sync, ...state }) => {
+      syncRef.current = { epoch: sync?.epoch ?? null, seq: sync?.seq ?? 0, state };
       setAuction(state);
       // When the host starts the auction, every participant leaves the lobby.
       if (state?.status === "active" || state?.status === "paused" || state?.status === "sold" || state?.status === "unsold" || state?.status === "ended") {
@@ -686,7 +703,7 @@ export default function App() {
       return;
     }
     const tick = () => setRemaining(Math.max(0,
-      Math.ceil((new Date(auction.deadline).getTime() - Date.now()) / 1000)
+      Math.ceil((new Date(auction.deadline).getTime() - clockRef.current.now()) / 1000)
     ));
     tick();
     const timer = setInterval(tick, 250);
@@ -716,7 +733,7 @@ export default function App() {
     if (auction.status === "active" && auction.deadline) {
       const deadline = new Date(auction.deadline).getTime();
       const loop = () => {
-        paint((deadline - Date.now()) / (duration * 1000));
+        paint((deadline - clockRef.current.now()) / (duration * 1000));
         raf = requestAnimationFrame(loop);
       };
       loop();

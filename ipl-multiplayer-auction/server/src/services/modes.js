@@ -9,6 +9,11 @@ export const MODES = {
     key: 'mega2026', dataset: 'mega2026', name: 'IPL Mega Auction 2026',
     tagline: 'The real IPL 2026 auction pool: capped and uncapped players with official base prices.',
     csv: 'ipl_mega_auction_2026_players.csv'
+  },
+  crick: {
+    key: 'crick', dataset: 'crick', name: 'Crick Auction Pool',
+    tagline: '468 players with ratings, IPL stats and photos: current squads plus all-time legends.',
+    csv: 'crick_auction_players.csv'
   }
 };
 export const DEFAULT_MODE = 'legends';
